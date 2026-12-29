@@ -466,13 +466,12 @@ pub struct UpdateProof {
 /// A client can query for a history of all versions associated with a given [AkdLabel], or the most recent k versions.
 /// The server returns a [HistoryProof] which can be verified to extract a list of [VerifyResult]s, one for each
 /// version.
-/// Let `n` be the latest version, `n_prev_pow` be the power of 2 that is at most n, `n_next_pow` the next power of 2 after `n`, and `epoch_prev_pow` be the power of 2 that
-/// is at most the current epoch. The [HistoryProof] consists of:
-/// - A list of [UpdateProof]s, one for each version, which each contain a membership proof for the version `n` being fresh,
-///   and a membership proof for the version `n-1` being stale
-/// - A membership proof for `n_prev_pow` (or empty if n is a power of 2)
-/// - A series of non-membership proofs for each version in the range `[n+1, n_next_pow]`
-/// - A series of non-membership proofs for each power of 2 in the range `[n_next_pow, epoch_prev_pow]`
+/// The [HistoryProof] consists of:
+/// - An [UpdateProof] for each returned version `v`, with a membership proof for fresh `v` and, if `v > 1`, one for stale `v-1`
+/// - A (possibly empty) series of membership proofs for past versions
+/// - A (possibly empty) series of non-membership proofs for future versions
+///
+/// The past and future versions are given by [`get_marker_versions()`](crate::utils::get_marker_versions).
 ///
 /// A client verifies this proof by first verifying each of the update proofs, checking that they are in decreasing
 /// consecutive order by version. Then, it verifies the remaining proofs.

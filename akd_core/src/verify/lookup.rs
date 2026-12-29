@@ -15,6 +15,10 @@ use crate::hash::Digest;
 use crate::{AkdLabel, LookupProof, VerifyResult, VersionFreshness};
 
 /// Verifies a lookup with respect to the root_hash
+///
+/// For checking a label's current value, history proofs are recommended instead:
+/// `Directory::key_history` (in the `akd` crate) and [`key_history_verify`](super::key_history_verify),
+/// both with [`HistoryParams::MostRecent(1)`](super::history::HistoryParams::MostRecent).
 pub fn lookup_verify<TC: Configuration>(
     vrf_public_key: &[u8],
     root_hash: Digest,

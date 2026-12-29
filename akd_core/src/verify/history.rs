@@ -187,10 +187,10 @@ fn verify_with_history_params(
     Ok((past_marker_versions, future_marker_versions))
 }
 
-/// Verifies a key history proof, given the corresponding sequence of hashes.
-/// Returns a vector of whether the validity of a hash could be verified.
-/// When false, the value <=> hash validity at the position could not be
-/// verified because the value has been removed ("tombstoned") from the storage layer.
+/// Verifies a key history proof, given the corresponding root hash.
+/// Returns the epoch, version, and value of each verified update, most recent first.
+/// With [`HistoryVerificationParams::AllowMissingValues`], any empty value is treated as a
+/// removed ("tombstoned") value, and its contents are not verified.
 pub fn key_history_verify<TC: Configuration>(
     vrf_public_key: &[u8],
     root_hash: Digest,
