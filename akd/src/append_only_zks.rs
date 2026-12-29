@@ -2267,6 +2267,61 @@ mod tests {
         Ok(())
     }
 
+    // A non-membership proof must use the longest prefix of its label. Every node on
+    // the path to a leaf has a child whose label is a prefix of the leaf's label, so
+    // none of them is the longest one.
+    test_config!(test_nonmembership_proof_requires_longest_prefix);
+    async fn test_nonmembership_proof_requires_longest_prefix<TC: Configuration>()
+    -> Result<(), AkdError> {
+        let mut rng = StdRng::seed_from_u64(42);
+        let elements = gen_random_elements(50, &mut rng);
+        let db = StorageManager::new_no_cache(AsyncInMemoryDatabase::new());
+        let mut azks = Azks::new::<TC, _>(&db).await?;
+        azks.batch_insert_nodes::<TC, _>(
+            &db,
+            elements.clone(),
+            InsertMode::Directory,
+            AzksParallelismConfig::disabled(),
+        )
+        .await?;
+        let root_hash = azks.get_root_hash::<TC, _>(&db).await?;
+        let epoch = azks.get_latest_epoch();
+
+        for element in elements {
+            let path = azks
+                .get_membership_proof::<TC, _>(&db, element.label)
+                .await?
+                .sibling_proofs;
+            for ancestor in path.iter().map(|step| step.label) {
+                let node = TreeNode::get_from_storage(&db, &NodeKey(ancestor), epoch).await?;
+                let mut children = [AzksElement {
+                    label: TC::empty_label(),
+                    value: TC::empty_node_hash(),
+                }; ARITY];
+                for (child, dir) in children.iter_mut().zip([Direction::Left, Direction::Right]) {
+                    let child_node = node.get_child_node(&db, dir, epoch).await?;
+                    child.label = node_to_label::<TC>(&child_node);
+                    child.value =
+                        node_to_azks_value::<TC>(&child_node, NodeHashingMode::WithLeafEpoch);
+                }
+                let proof = NonMembershipProof {
+                    label: element.label,
+                    longest_prefix: ancestor,
+                    longest_prefix_children: children,
+                    longest_prefix_membership_proof: azks
+                        .get_membership_proof::<TC, _>(&db, ancestor)
+                        .await?,
+                };
+                assert!(
+                    verify_nonmembership_for_tests_only::<TC>(root_hash, &proof).is_err(),
+                    "accepted {ancestor}, which isn't the longest prefix of {}",
+                    element.label
+                );
+            }
+        }
+        Ok(())
+    }
+
     test_config!(test_append_only_proof_very_tiny);
     async fn test_append_only_proof_very_tiny<TC: Configuration>() -> Result<(), AkdError> {
         let database = AsyncInMemoryDatabase::new();

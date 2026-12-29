@@ -89,12 +89,17 @@ pub(crate) fn verify_nonmembership<TC: Configuration>(
     root_hash: Digest,
     proof: &NonMembershipProof,
 ) -> Result<(), VerificationError> {
-    // Verify that the proof's label is not equal to either of the children's labels
-    if proof.label == proof.longest_prefix_children[0].label
-        || proof.label == proof.longest_prefix_children[1].label
+    // Verify that neither child's label is a prefix of (or equal to) the proof's label.
+    // Otherwise longest_prefix is not the longest prefix in the tree, and the label could
+    // still be present below that child. A missing child is represented by the empty label,
+    // which has no bits and must be skipped.
+    if proof
+        .longest_prefix_children
+        .iter()
+        .any(|child| child.label != TC::empty_label() && child.label.is_prefix_of(&proof.label))
     {
         return Err(VerificationError::NonMembershipProof(
-            "Proof's label is equal to one of the children's labels".to_string(),
+            "One of the children's labels is a prefix of the proof's label".to_string(),
         ));
     }
 
