@@ -10,7 +10,7 @@
 #[cfg(feature = "nostd")]
 use alloc::vec::Vec;
 
-/// This array is: [2, 4, 16, 256, 65536, 2^32] and is used in get_marker_versions() as
+/// This array is: [1, 2, 4, 16, 256, 65536, 2^32] and is used in get_marker_versions() as
 /// an efficiency optimization
 const MARKER_VERSION_SKIPLIST: [u64; 7] = [1, 1 << 1, 1 << 2, 1 << 4, 1 << 8, 1 << 16, 1 << 32];
 
@@ -72,15 +72,15 @@ fn get_bit_length(input: u64) -> u64 {
 ///
 /// The future marker versions are determined as follows:
 ///
-/// 1. Include all powers of 2 that begin from start_version, up until the smallest element in
-///    MARKER_VERSION_SKIPLIST that is greater than start_version.
-/// 2. Include all elements of MARKER_VERSION_SKIPLIST that are between start_version and epoch.
-/// 3. Include at most a log_2(start_version) number of versions between start_version and the
-///    smallest power of 2 greater than start_version, determined as follows: For each bit position i
-///    in start_version, if the bit is 0, include the value of start_version with the ith bit set
+/// 1. Include all powers of 2 that begin from end_version, up until the smallest element in
+///    MARKER_VERSION_SKIPLIST that is greater than end_version.
+/// 2. Include all elements of MARKER_VERSION_SKIPLIST that are between end_version and epoch.
+/// 3. Include at most a log_2(end_version) number of versions between end_version and the
+///    smallest power of 2 greater than end_version, determined as follows: For each bit position i
+///    in end_version, if the bit is 0, include the value of end_version with the ith bit set
 ///    to 1 and followed by trailing zeros.
 ///
-/// As a concrete example, if start_version = 85, the future marker versions would be
+/// As a concrete example, if end_version = 85, the future marker versions would be
 /// [86, 88, 96, 128, 256, 65536, 2^32] (potentially truncated depending on if any of these
 /// numbers exceed epoch).
 ///
@@ -400,6 +400,32 @@ mod tests {
                 assert!(future_versions_sorted == future_versions);
                 future_versions_sorted.dedup();
                 assert_eq!(future_versions_sorted.len(), future_versions.len());
+            }
+        }
+    }
+
+    #[test]
+    fn test_marker_versions_intersect() {
+        // Ensure that two history proofs for the same label and epoch, with latest versions n < m,
+        // always contradict each other: some future version for n (which must not exist) is also a
+        // past version for m, or in the range of versions that ends at m (which must exist).
+
+        // This covers all epochs and all ranges of versions up to 600. Checking the shortest
+        // ranges at epoch m is enough: extending a range keeps these marker versions and only adds
+        // versions to it, and a later epoch only adds future versions (which is also checked).
+        for n in 1..600 {
+            for start_version in 1..=600 {
+                let m = start_version.max(n + 1);
+                let (_, future_versions) = get_marker_versions(n, n, m);
+                let (_, next_future_versions) = get_marker_versions(n, n, m + 1);
+                assert!(next_future_versions.starts_with(&future_versions));
+                let (past_versions, _) = get_marker_versions(start_version, m, m);
+                assert!(
+                    future_versions
+                        .iter()
+                        .any(|v| past_versions.contains(v) || (start_version..=m).contains(v)),
+                    "n = {n}, start_version = {start_version}, m = {m}"
+                );
             }
         }
     }

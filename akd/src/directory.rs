@@ -266,6 +266,10 @@ where
 
     /// Provides proof for correctness of latest version
     ///
+    /// For checking a label's current value, history proofs are recommended instead:
+    /// [`Directory::key_history`] and [`key_history_verify`](crate::client::key_history_verify),
+    /// both with [`HistoryParams::MostRecent(1)`](HistoryParams::MostRecent).
+    ///
     /// * `akd_label`: The target label to generate a lookup proof for
     ///
     /// Returns [Ok((LookupProof, EpochHash))] upon successful generation for the latest version

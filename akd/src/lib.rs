@@ -118,15 +118,25 @@
 //! #         vrf,
 //! #         AzksParallelismConfig::default()
 //! #     ).await.unwrap();
-//! let EpochHash(epoch, root_hash) = akd.publish(entries)
+//! let EpochHash(epoch, root_hash) = akd.publish(entries.clone())
 //!     .await.expect("Error with publishing");
 //! println!("Published epoch {} with root hash: {}", epoch, hex::encode(root_hash));
+//!
+//! // Publishing the same entries again changes nothing
+//! let unchanged = akd.publish(entries)
+//!     .await.expect("Error with publishing");
+//! assert_eq!(unchanged, EpochHash(epoch, root_hash));
 //! # });
 //! ```
 //! This function can be called repeatedly to add entries to the directory, with each invocation
-//! producing a new epoch and root hash for the directory.
+//! that adds or changes an entry producing a new epoch and root hash for the directory. Otherwise,
+//! the current epoch and root hash are returned.
 //!
 //! ## Lookup Proofs
+//! For checking a label's current value, history proofs are recommended instead of lookup proofs:
+//! [`Directory::key_history`] and [`client::key_history_verify`], both with
+//! [`HistoryParams::MostRecent(1)`](HistoryParams::MostRecent).
+//!
 //! We can call [`Directory::lookup`] to generate a [`LookupProof`] that proves the correctness
 //! of a client lookup for an existing entry.
 //! ```
@@ -353,6 +363,76 @@
 //! # });
 //! ```
 //!
+//! ### Checking Your Own Key Over Time
+//! A client can use history proofs to notice every change in the history of its own key since its last check, even
+//! one that was later reversed. At the first check, it saves the latest [`VerifyResult`]. At the next check, it looks
+//! for this exact result in the verified history, which lists the latest result first. Every result before it is a
+//! change made since then, which the client should be able to explain.
+//!
+//! This only works with a recent epoch number and root hash that other clients also see. The epoch must not be older
+//! than at the previous check, and [auditors](#append-only-proofs) must have checked every epoch up to it. The client
+//! must also use the same VRF public key as other clients. Ensuring this is outside of the scope of this library, so
+//! the following example simply uses what the directory returns.
+//!
+//! In this example, the value changes and then changes back between two checks. Comparing only the latest value
+//! with the saved one would miss both changes.
+//! ```
+//! # use akd::append_only_zks::AzksParallelismConfig;
+//! # use akd::storage::StorageManager;
+//! # use akd::storage::memory::AsyncInMemoryDatabase;
+//! # use akd::ecvrf::HardCodedAkdVRF;
+//! # use akd::directory::Directory;
+//! # use akd::{AkdLabel, AkdValue, HistoryParams};
+//! #
+//! # type Config = akd::WhatsAppV1Configuration;
+//! #
+//! # let db = AsyncInMemoryDatabase::new();
+//! # let storage_manager = StorageManager::new_no_cache(db);
+//! # let vrf = HardCodedAkdVRF{};
+//! #
+//! # tokio_test::block_on(async {
+//! #     let akd = Directory::<Config, _, _>::new(storage_manager, vrf, AzksParallelismConfig::default()).await.unwrap();
+//! let label = AkdLabel::from("first entry");
+//! akd.publish(vec![(label.clone(), AkdValue::from("first value"))])
+//!     .await.expect("Error with publishing");
+//!
+//! let public_key = akd.get_public_key().await.expect("Could not fetch public key");
+//! let verified_history = || async {
+//!     let history_params = HistoryParams::Complete;
+//!     let (history_proof, epoch_hash) = akd.key_history(&label, history_params)
+//!         .await.expect("Could not generate proof");
+//!     akd::client::key_history_verify::<Config>(
+//!         public_key.as_bytes(),
+//!         epoch_hash.hash(),
+//!         epoch_hash.epoch(),
+//!         label.clone(),
+//!         history_proof,
+//!         akd::HistoryVerificationParams::Default { history_params },
+//!     ).expect("Could not verify history")
+//! };
+//!
+//! // At the first check, save the latest result
+//! let saved = verified_history().await[0].clone();
+//!
+//! // The value changes, and then changes back
+//! for value in ["other value", "first value"] {
+//!     akd.publish(vec![(label.clone(), AkdValue::from(value))])
+//!         .await.expect("Error with publishing");
+//! }
+//!
+//! // At the next check, every result before the saved one is a change to explain
+//! let history = verified_history().await;
+//! let position = history.iter().position(|result| *result == saved)
+//!     .expect("The saved result is missing from the history");
+//! let changes = &history[..position];
+//! assert_eq!(changes.len(), 2);
+//! assert_eq!(changes[0].value, saved.value);
+//! # });
+//! ```
+//! Once the client has accepted the changes, it saves `history[0]` as the new result. If the saved result is missing,
+//! the client should report a failure, and never silently replace it with a newer one. With
+//! [`HistoryParams::MostRecent`], it can first ask for a longer history.
+//!
 //! ## Append-Only Proofs
 //! In addition to the client API calls, the AKD also provides proofs to auditors that its commitments evolved correctly.
 //! Below we illustrate how the server responds to an audit query between two epochs.
@@ -483,10 +563,6 @@
 //! to the client. The enum has the following options:
 //! - [HistoryParams::Complete]: Includes a complete history of all updates to an entry. This is the default option.
 //! - [HistoryParams::MostRecent]: Includes (at most) the most recent input number of updates for an entry.
-//!
-//! Note that the "insecure" options are not recommended for use in production, as they do not provide a
-//! complete history of updates, and lack inclusion proofs for earlier entries. These options should only be
-//! used for testing purposes.
 //!
 //!
 //! ## Compilation Features
