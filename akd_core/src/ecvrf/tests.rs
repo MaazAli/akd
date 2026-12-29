@@ -15,7 +15,8 @@ use alloc::format;
 use bincode::serialize;
 use core::convert::TryFrom;
 use curve25519_dalek::{
-    constants::ED25519_BASEPOINT_POINT, edwards::CompressedEdwardsY,
+    constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION},
+    edwards::CompressedEdwardsY,
     scalar::Scalar as ed25519_Scalar,
 };
 use ed25519_dalek::{
@@ -265,6 +266,24 @@ fn test_verify() {
             .verify(&from_string!(Proof, tv.pi), tv.alpha)
             .is_ok());
     }
+}
+
+#[test]
+fn test_verify_small_order_component() {
+    // If the key and gamma include a point of order 2, a proof with an even c is still valid.
+    // It would be rejected if verify() negated c, which makes it odd, instead of the points.
+    let sk = VRFExpandedPrivateKey::from(&from_string!(VRFPrivateKey, TESTVECTORS[0].SK));
+    let x = ed25519_Scalar::from_bytes_mod_order(sk.key.to_bytes());
+    let pk_point = ED25519_BASEPOINT_POINT * x + EIGHT_TORSION[4];
+    let pk = VRFPublicKey::try_from(&pk_point.compress().to_bytes()[..]).unwrap();
+    let h_point = pk.encode_to_curve(b"");
+    let gamma = h_point * x + EIGHT_TORSION[4];
+
+    let k = ed25519_Scalar::from(4u64); // the smallest k that makes c even
+    let points = [gamma, ED25519_BASEPOINT_POINT * k, h_point * k];
+    let c = hash_points(*pk, &h_point.compress().to_bytes(), &points);
+    let proof = Proof::new(gamma, c, k + c * x);
+    assert!(pk.verify(&proof, b"").is_ok());
 }
 
 #[test]
