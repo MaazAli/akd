@@ -9,6 +9,8 @@
 
 use akd_core::configuration::Configuration;
 
+#[cfg(feature = "preload_history")]
+use crate::HistoryParams;
 use crate::{
     append_only_zks::AzksParallelismConfig,
     directory::Directory,
@@ -56,11 +58,12 @@ async fn test_publish_op_makes_no_get_requests<TC: Configuration>() -> Result<()
     let mut db2 = MockLocalDatabase {
         ..Default::default()
     };
-    setup_mocked_db(&mut db2, &test_db);
+    // the first matching expectation is used, so this one has to come before the setup
     db2.expect_get::<TreeNodeWithPreviousValue>()
         .returning(|_| Err(StorageError::Other("Boom!".to_string())));
+    setup_mocked_db(&mut db2, &test_db);
 
-    let storage = StorageManager::new_no_cache(db2);
+    let storage = StorageManager::new(db2, None, None, None);
     let vrf = HardCodedAkdVRF {};
     let akd = Directory::<TC, _, _>::new(storage, vrf, AzksParallelismConfig::default())
         .await
@@ -80,6 +83,46 @@ async fn test_publish_op_makes_no_get_requests<TC: Configuration>() -> Result<()
     akd.publish(updates)
         .await
         .expect("Failed to do subsequent publish");
+
+    Ok(())
+}
+
+#[cfg(feature = "preload_history")]
+test_config!(test_key_history_makes_no_get_requests);
+#[cfg(feature = "preload_history")]
+async fn test_key_history_makes_no_get_requests<TC: Configuration>() -> Result<(), AkdError> {
+    let test_db = AsyncInMemoryDatabase::new();
+    let vrf = HardCodedAkdVRF {};
+    let config = AzksParallelismConfig::default();
+    let storage = StorageManager::new_no_cache(test_db.clone());
+    let akd = Directory::<TC, _, _>::new(storage, vrf.clone(), config).await?;
+
+    // label i is updated in epochs 1 to i, so it ends up at version i
+    for epoch in 1..=8 {
+        let updates = (epoch..=8)
+            .map(|i| (AkdLabel(vec![i]), AkdValue(vec![epoch])))
+            .collect();
+        akd.publish(updates).await?;
+    }
+
+    // create a new mock on the same data, this time which explodes on any "get" of tree-nodes
+    let mut db = MockLocalDatabase::default();
+    db.expect_get::<TreeNodeWithPreviousValue>()
+        .returning(|_| Err(StorageError::Other("Boom!".to_string())));
+    setup_mocked_db(&mut db, &test_db);
+    let storage = StorageManager::new(db, None, None, None);
+    let akd = Directory::<TC, _, _>::new(storage.clone(), vrf, config).await?;
+
+    for version in [1, 2, 7] {
+        for params in [
+            HistoryParams::MostRecent(1),
+            HistoryParams::MostRecent(2),
+            HistoryParams::Complete,
+        ] {
+            storage.flush_cache().await;
+            akd.key_history(&AkdLabel(vec![version]), params).await?;
+        }
+    }
 
     Ok(())
 }

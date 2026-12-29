@@ -528,15 +528,21 @@ where
             get_marker_versions(start_version, end_version, current_epoch);
 
         #[cfg(feature = "preload_history")]
-        {
-            let mut lookup_infos = vec![];
+        if self.storage.has_cache() {
+            // Every label proven below. A path left out here is later read one node at a time.
+            let mut node_labels = vec![];
             for ud in user_data.iter() {
-                if let Ok(lo) = self.build_lookup_info(ud).await {
-                    lookup_infos.push(lo);
+                node_labels.push(ud.label);
+                if ud.version > 1 {
+                    if let Ok(node_label) = self
+                        .vrf
+                        .get_node_label::<TC>(akd_label, VersionFreshness::Stale, ud.version - 1)
+                        .await
+                    {
+                        node_labels.push(node_label);
+                    }
                 }
             }
-
-            let mut marker_labels = vec![];
             for version in past_marker_versions
                 .iter()
                 .chain(future_marker_versions.iter())
@@ -545,11 +551,11 @@ where
                     .vrf
                     .get_node_label::<TC>(akd_label, VersionFreshness::Fresh, *version)
                     .await?;
-                marker_labels.push(node_label);
+                node_labels.push(node_label);
             }
 
             current_azks
-                .preload_lookup_nodes(&self.storage, &lookup_infos, Some(marker_labels))
+                .preload_lookup_nodes(&self.storage, &[], Some(node_labels))
                 .await?;
         }
 
