@@ -48,7 +48,7 @@ async fn tic_toc<T>(f: impl core::future::Future<Output = T>) -> (T, Option<f64>
     (f.await, None)
 }
 
-/// An azks is built both by the [crate::directory::Directory] and the auditor.
+/// An azks can be built both by the [crate::directory::Directory] and from audit proofs.
 /// However, both constructions have very minor differences, and the insert
 /// mode enum is used to differentiate between the two.
 #[derive(Debug, Clone, Copy)]

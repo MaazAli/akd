@@ -10,16 +10,16 @@
 use akd_core::configuration::Configuration;
 use akd_core::AzksElement;
 
-use crate::append_only_zks::AzksParallelismConfig;
 use crate::AzksValue;
 use crate::{
-    append_only_zks::InsertMode,
     errors::{AkdError, AuditorError, AzksError},
-    storage::{manager::StorageManager, memory::AsyncInMemoryDatabase},
-    AppendOnlyProof, Azks, Digest, SingleAppendOnlyProof,
+    AppendOnlyProof, Digest, NodeLabel, PrefixOrdering, SingleAppendOnlyProof, LEAF_LEN,
 };
 
 /// Verifies an audit proof, given start and end hashes for a merkle patricia tree.
+///
+/// This works without an async runtime. It is processor-bound and never yields, so callers
+/// should offload large audits from a busy runtime, for example to a blocking thread.
 #[cfg_attr(feature = "tracing_instrument", tracing::instrument(skip_all))]
 pub async fn audit_verify<TC: Configuration>(
     hashes: Vec<Digest>,
@@ -57,10 +57,10 @@ pub async fn audit_verify<TC: Configuration>(
 
 /// Helper for audit, verifies an append-only proof.
 ///
-/// This function first creates a new AZKS instance with the unchanged nodes from the proof,
-/// then it verifies the start hash against the root hash of this AZKS instance.
-/// Next, it creates another AZKS instance with the unchanged nodes and inserted nodes,
-/// and verifies the end hash against the root hash of this second AZKS instance.
+/// This function first computes the root hash of the tree over the unchanged nodes from the proof,
+/// then it verifies the start hash against it.
+/// Next, it computes the root hash of the tree over the unchanged nodes and inserted nodes,
+/// and verifies the end hash against it.
 #[cfg_attr(feature = "tracing_instrument", tracing::instrument(skip_all))]
 pub async fn verify_consecutive_append_only<TC: Configuration>(
     proof: &SingleAppendOnlyProof,
@@ -68,7 +68,7 @@ pub async fn verify_consecutive_append_only<TC: Configuration>(
     end_hash: Digest,
     end_epoch: u64,
 ) -> Result<(), AkdError> {
-    verify_append_only_hash::<TC>(proof.unchanged_nodes.clone(), start_hash, None).await?;
+    verify_append_only_hash::<TC>(proof.unchanged_nodes.clone(), start_hash)?;
 
     let mut unchanged_with_inserted_nodes = proof.unchanged_nodes.clone();
     unchanged_with_inserted_nodes.extend(proof.inserted.iter().map(|x| {
@@ -77,35 +77,43 @@ pub async fn verify_consecutive_append_only<TC: Configuration>(
         y
     }));
 
-    verify_append_only_hash::<TC>(unchanged_with_inserted_nodes, end_hash, Some(end_epoch - 1))
-        .await?;
+    verify_append_only_hash::<TC>(unchanged_with_inserted_nodes, end_hash)?;
     Ok(())
 }
 
-/// This function verifies the root hash of an AZKS instance against an expected hash.
-/// It creates an AZKS instance from a set of nodes, and checks if the computed root
-/// hash matches the expected hash. The optional latest_epoch parameter allows for
-/// specifying the latest epoch for the AZKS instance.
-async fn verify_append_only_hash<TC: Configuration>(
-    nodes: Vec<AzksElement>,
+/// This function verifies the root hash of the tree over a set of nodes against an expected hash.
+/// The nodes determine a single tree, provided that no label is a prefix of another.
+fn verify_append_only_hash<TC: Configuration>(
+    mut nodes: Vec<AzksElement>,
     expected_hash: Digest,
-    latest_epoch: Option<u64>,
 ) -> Result<(), AkdError> {
-    let manager = StorageManager::new_no_cache(
-        AsyncInMemoryDatabase::new_with_remove_child_nodes_on_insertion(),
-    );
-    let mut azks = Azks::new::<TC, _>(&manager).await?;
-    if let Some(epoch) = latest_epoch {
-        azks.latest_epoch = epoch;
+    // Not the order of `NodeLabel`, which compares lengths first
+    nodes.sort_unstable_by_key(|node| node.label.label_val);
+
+    let bad_length = nodes
+        .iter()
+        .find(|node| !(1..=LEAF_LEN).contains(&node.label.label_len));
+    // All labels that start with a prefix sort next to each other, with the prefix itself among
+    // them, whatever bits it has beyond its length. So a prefix always clashes with a neighbor.
+    let clash = nodes.windows(2).find(|pair| {
+        let (a, b) = (pair[0].label, pair[1].label);
+        common_prefix_len(a, b) >= a.label_len.min(b.label_len)
+    });
+    if let Some(node) = bad_length.or(clash.map(|pair| &pair[0])) {
+        return Err(AkdError::AzksErr(AzksError::BatchInsertDroppedNode(
+            format!(
+                "label {} is empty, too long or overlaps with another label",
+                node.label
+            ),
+        )));
     }
-    azks.batch_insert_nodes::<TC, _>(
-        &manager,
-        nodes,
-        InsertMode::Auditor,
-        AzksParallelismConfig::default(),
-    )
-    .await?;
-    let computed_hash: Digest = azks.get_root_hash::<TC, _>(&manager).await?;
+
+    let root_value = if nodes.is_empty() {
+        TC::empty_root_value()
+    } else {
+        compute_node_value::<TC>(NodeLabel::root(), &nodes)
+    };
+    let computed_hash = TC::compute_root_hash_from_val(&root_value);
     if computed_hash != expected_hash {
         return Err(AkdError::AzksErr(AzksError::VerifyAppendOnlyProof(
             format!(
@@ -118,14 +126,63 @@ async fn verify_append_only_hash<TC: Configuration>(
     Ok(())
 }
 
+/// Computes the value of the node with the given label from the nodes beneath it, which must be
+/// sorted and have labels that are not prefixes of one another. Labels grow with each call, which
+/// limits the recursion to 256 levels.
+fn compute_node_value<TC: Configuration>(label: NodeLabel, nodes: &[AzksElement]) -> AzksValue {
+    let split = nodes
+        .partition_point(|node| label.get_prefix_ordering(node.label) == PrefixOrdering::WithZero);
+    let [left, right] = [&nodes[..split], &nodes[split..]].map(|child| match child {
+        [] => AzksElement {
+            label: TC::empty_label(),
+            value: TC::empty_node_hash(),
+        },
+        [node] => *node,
+        [first, .., last] => {
+            let len = common_prefix_len(first.label, last.label);
+            let label = first.label.get_prefix(len);
+            AzksElement {
+                label,
+                value: compute_node_value::<TC>(label, child),
+            }
+        }
+    });
+    TC::compute_parent_hash_from_children(
+        &left.value,
+        &left.label.value::<TC>(),
+        &right.value,
+        &right.label.value::<TC>(),
+    )
+}
+
+/// Returns the number of leading bits that the values of two labels have in common. Unlike
+/// [NodeLabel::get_longest_common_prefix], this doesn't treat the empty label specially, which
+/// could make [compute_node_value] endless if a configuration's empty label isn't zero-length.
+fn common_prefix_len(a: NodeLabel, b: NodeLabel) -> u32 {
+    let mut len = 0;
+    for (a, b) in a.label_val.iter().zip(&b.label_val) {
+        len += (a ^ b).leading_zeros();
+        if a != b {
+            break;
+        }
+    }
+    len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::append_only_zks::{Azks, AzksParallelismConfig, InsertMode};
     use crate::client::verify_membership_for_tests_only;
+    use crate::storage::{manager::StorageManager, memory::AsyncInMemoryDatabase};
     use crate::test_config;
     use crate::{
         AzksValue, Direction, MembershipProof, NodeLabel, SiblingProof, SingleAppendOnlyProof,
     };
+    use crate::{ExampleLabel, ExperimentalConfiguration, WhatsAppV1Configuration};
+    use akd_core::test_config_sync;
+    use futures::executor::block_on;
+    use proptest::prelude::*;
 
     // Regression test for the auditor append-only bypass: when an unchanged
     // interior node's label is a strict prefix of an inserted leaf's label,
@@ -223,5 +280,123 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    // Unlike `test_config`, this doesn't provide a Tokio runtime.
+    test_config_sync!(test_audit_verify_without_runtime);
+    fn test_audit_verify_without_runtime<TC: Configuration>() {
+        let (hashes, proof) = block_on(async {
+            let db = StorageManager::new_no_cache(AsyncInMemoryDatabase::new());
+            let config = AzksParallelismConfig::disabled();
+            let mut azks = Azks::new::<TC, _>(&db).await?;
+            let mut hashes = vec![];
+            for epoch in 1..=3 {
+                let leaves = (0..20)
+                    .map(|i| AzksElement {
+                        label: NodeLabel::new(TC::hash(&[epoch, i]), LEAF_LEN),
+                        value: AzksValue(TC::hash(&[i])),
+                    })
+                    .collect();
+                azks.batch_insert_nodes::<TC, _>(&db, leaves, InsertMode::Directory, config)
+                    .await?;
+                hashes.push(azks.get_root_hash::<TC, _>(&db).await?);
+            }
+            let proof = azks
+                .get_append_only_proof::<TC, _>(&db, 1, 3, config)
+                .await?;
+            Ok::<_, AkdError>((hashes, proof))
+        })
+        .unwrap();
+        let verify = |hashes| block_on(audit_verify::<TC>(hashes, proof.clone()));
+        assert_eq!(verify(hashes.clone()), Ok(()));
+
+        for i in 0..hashes.len() {
+            let mut wrong_hashes = hashes.clone();
+            wrong_hashes[i][0] ^= 1;
+            assert!(verify(wrong_hashes).is_err());
+        }
+    }
+
+    // An AZKS with the same nodes must have the same root hash, or reject the nodes too.
+    fn assert_matches_azks<TC: Configuration>(nodes: Vec<AzksElement>) {
+        let azks_root_hash = block_on(async {
+            let db = StorageManager::new_no_cache(
+                AsyncInMemoryDatabase::new_with_remove_child_nodes_on_insertion(),
+            );
+            let config = AzksParallelismConfig::disabled();
+            let mut azks = Azks::new::<TC, _>(&db).await?;
+            azks.batch_insert_nodes::<TC, _>(&db, nodes.clone(), InsertMode::Auditor, config)
+                .await?;
+            azks.get_root_hash::<TC, _>(&db).await
+        });
+        match azks_root_hash {
+            Ok(root_hash) => {
+                assert_eq!(verify_append_only_hash::<TC>(nodes, root_hash), Ok(()));
+            }
+            Err(AkdError::AzksErr(AzksError::BatchInsertDroppedNode(_))) => assert!(matches!(
+                verify_append_only_hash::<TC>(nodes, Digest::default()),
+                Err(AkdError::AzksErr(AzksError::BatchInsertDroppedNode(_)))
+            )),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    // A node whose label starts with up to 31 bytes of zeros or ones and continues at random, also
+    // beyond its length.
+    fn arbitrary_node() -> impl Strategy<Value = AzksElement> {
+        (0..32usize, any::<bool>(), any::<[u8; 32]>()).prop_flat_map(|(shared, ones, random)| {
+            let mut label_val = random;
+            label_val[..shared].fill(if ones { 0xff } else { 0 });
+            (8 * shared as u32 + 1..=LEAF_LEN).prop_map(move |label_len| AzksElement {
+                label: NodeLabel::new(label_val, label_len),
+                value: AzksValue(random),
+            })
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn test_root_hash_matches_azks(nodes in prop::collection::vec(arbitrary_node(), 0..32)) {
+            assert_matches_azks::<WhatsAppV1Configuration>(nodes.clone());
+            assert_matches_azks::<ExperimentalConfiguration<ExampleLabel>>(nodes);
+        }
+    }
+
+    test_config_sync!(test_root_hash_edge_cases);
+    fn test_root_hash_edge_cases<TC: Configuration>() {
+        let node = |label_val, label_len| AzksElement {
+            label: NodeLabel::new(label_val, label_len),
+            value: AzksValue(TC::hash(b"value")),
+        };
+        assert_matches_azks::<TC>(vec![]);
+        assert_matches_azks::<TC>(vec![node([0; 32], 0)]);
+        assert_matches_azks::<TC>(vec![node([0; 32], 256); 2]);
+        // The bits beyond the prefix's length sort it after a third label.
+        assert_matches_azks::<TC>(vec![
+            node([0; 32], 256),
+            node([0x40; 32], 256),
+            node([0x7f; 32], 1),
+        ]);
+
+        // An AZKS can accept this label, although it is longer than a leaf's.
+        let result = verify_append_only_hash::<TC>(vec![node([0; 32], 257)], Digest::default());
+        assert!(matches!(
+            result,
+            Err(AkdError::AzksErr(AzksError::BatchInsertDroppedNode(_)))
+        ));
+
+        // The deepest possible tree must not overflow the stack. It has the all-zero label, and one
+        // label for each bit at which another can part from it.
+        let mut deepest = vec![node([0; 32], LEAF_LEN)];
+        for i in 0..LEAF_LEN {
+            let mut label_val = [0; 32];
+            label_val[i as usize / 8] = 0x80 >> (i % 8);
+            deepest.push(node(label_val, i + 1));
+        }
+        let result = verify_append_only_hash::<TC>(deepest, Digest::default());
+        assert!(matches!(
+            result,
+            Err(AkdError::AzksErr(AzksError::VerifyAppendOnlyProof(_)))
+        ));
     }
 }
