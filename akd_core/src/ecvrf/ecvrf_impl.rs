@@ -14,9 +14,8 @@ use alloc::format;
 use alloc::string::ToString;
 use core::convert::TryFrom;
 use curve25519_dalek::digest::Update;
-use curve25519_dalek::traits::IsIdentity;
+use curve25519_dalek::traits::{IsIdentity, VartimeMultiscalarMul};
 use curve25519_dalek::{
-    constants::ED25519_BASEPOINT_POINT,
     edwards::{CompressedEdwardsY, EdwardsPoint},
     scalar::Scalar as ed25519_Scalar,
 };
@@ -217,13 +216,14 @@ impl VRFPublicKey {
                 ))
             }
         };
+        // Variable time is fine here because the scalars come from the proof, not a secret key.
         let cprime = hash_points(
             self.0,
             &h_point.compress().to_bytes(),
             &[
                 proof.gamma,
-                ED25519_BASEPOINT_POINT * proof.s - pk_point * proof.c,
-                h_point * proof.s - proof.gamma * proof.c,
+                EdwardsPoint::vartime_double_scalar_mul_basepoint(&proof.c, &-pk_point, &proof.s),
+                EdwardsPoint::vartime_multiscalar_mul([proof.s, proof.c], [h_point, -proof.gamma]),
             ],
         );
 
