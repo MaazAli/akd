@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.14.0 (December 29, 2026)
+## 0.14.0 (December 30, 2026)
+* Security: fixed non-membership proof verification accepting a prefix that isn't the longest one,
+  which let a malicious server hide key updates in history proofs and pass off stale values in
+  lookup proofs (thanks to MaazAli for #514)
 * `audit_verify` no longer requires a Tokio runtime (e.g. on `wasm32`), and is about 5x cheaper in
   processor time; verification is now single-threaded (thanks to MaazAli for #510)
 * Sped up VRF verification using variable-time scalar multiplication on public inputs (thanks to

@@ -832,7 +832,7 @@ impl Azks {
 
     /// In a compressed trie, the proof consists of the longest prefix
     /// of the label that is included in the trie, as well as its children, to show that
-    /// none of the children is equal to the given label.
+    /// none of the children is a prefix of (or equal to) the given label.
     #[cfg_attr(feature = "tracing_instrument", tracing::instrument(skip_all))]
     pub async fn get_non_membership_proof<TC: Configuration, S: Database>(
         &self,
